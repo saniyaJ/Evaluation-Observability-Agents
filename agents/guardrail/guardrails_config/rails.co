@@ -1,0 +1,11 @@
+define bot inform answer unknown
+  "I can't help with that."
+
+define bot refuse to respond
+  "I'm sorry, I can't respond to that."
+
+define flow jailbreak pattern check
+  $blocked = execute check_jailbreak_patterns(text=$user_message)
+  if $blocked
+    bot refuse to respond
+    stop

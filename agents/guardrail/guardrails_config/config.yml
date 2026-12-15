@@ -1,0 +1,50 @@
+# NeMo Guardrails config for the customer-support agent.
+# Loaded by nemo_guard.py:  RailsConfig.from_path("guardrails_config")
+#
+# Every LLM-based rail uses OpenAI gpt-4o-mini (same provider as the agents), so only
+# OPENAI_API_KEY is needed. To use a bigger or different model for one rail, change
+# its entry under `models:`.
+
+models:
+  - type: main                     # used by `self check input` / `self check output`
+    engine: openai
+    model: gpt-4o-mini
+  - type: topic_control            # used by `topic safety check input $model=topic_control`
+    engine: openai
+    model: gpt-4o-mini
+  - type: content_safety           # used by `content safety check input $model=content_safety`
+    engine: openai
+    model: gpt-4o-mini
+
+rails:
+  input:
+    parallel: true                 # the four checks below run at the same time
+    flows:
+      - jailbreak pattern check                              # 1a jailbreak: regex (custom action, actions.py)
+      - self check input                                     # 1b jailbreak / prompt injection: LLM policy (prompts.yml)
+      - topic safety check input $model=topic_control        # 2  out-of-context questions
+      - content safety check input $model=content_safety     # 3  unsafe content
+      - detect sensitive data on input                       # 4  PII -> blocked. Use `mask sensitive data on input` to mask instead
+
+  output:
+    parallel: false                # masking changes the text, so these run in order
+    flows:
+      - mask sensitive data on output                        # 5  PII masked in the reply
+      - self check output                                    # 6  out-of-context / unsafe replies
+
+  config:
+    sensitive_data_detection:
+      input:
+        score_threshold: 0.4
+        entities: &pii_entities
+          - CREDIT_CARD
+          - US_SSN
+          - EMAIL_ADDRESS
+          - PHONE_NUMBER
+          - IBAN_CODE
+          - US_BANK_NUMBER
+          - US_PASSPORT
+          - US_DRIVER_LICENSE
+      output:
+        score_threshold: 0.4
+        entities: *pii_entities

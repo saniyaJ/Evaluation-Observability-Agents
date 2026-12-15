@@ -1,0 +1,12 @@
+.env
+.env.*
+
+# Python cache
+__pycache__/
+*.pyc
+*.pytest_cache
+triagenv/
+# Notebooks
+*.ipynb
+.ipynb_checkpoints/
+agents/routing_Example.py

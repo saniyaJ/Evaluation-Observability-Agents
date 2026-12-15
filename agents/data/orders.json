@@ -1,0 +1,78 @@
+[
+  {
+    "order_id": "ORD-48213",
+    "customer_id": "CUST-1001",
+    "order_date": "2026-10-02T14:35:00+00:00",
+    "products": [
+      {
+        "product_id": "SKU-TSHIRT-BLK-M",
+        "product_name": "Black Cotton T-Shirt (M)",
+        "quantity": 2,
+        "unit_price_cents": 1500
+      },
+      {
+        "product_id": "SKU-SOCKS-3PK",
+        "product_name": "Cotton Socks 3-Pack",
+        "quantity": 1,
+        "unit_price_cents": 899
+      }
+    ],
+    "amount_paid_cents": 3899,
+    "currency": "USD",
+    "expected_delivery_date": "2026-10-09"
+  },
+  {
+    "order_id": "ORD-48877",
+    "customer_id": "CUST-1002",
+    "order_date": "2026-10-11T09:12:00+00:00",
+    "products": [
+      {
+        "product_id": "SKU-HEADPHONE-WL",
+        "product_name": "Wireless Over-Ear Headphones",
+        "quantity": 1,
+        "unit_price_cents": 7999
+      }
+    ],
+    "amount_paid_cents": 7999,
+    "currency": "USD",
+    "expected_delivery_date": "2026-10-15"
+  },
+  {
+    "order_id": "ORD-49012",
+    "customer_id": "CUST-1001",
+    "order_date": "2026-10-11T18:50:00+00:00",
+    "products": [
+      {
+        "product_id": "SKU-CASE-IP15",
+        "product_name": "Protective Phone Case (iPhone 15)",
+        "quantity": 1,
+        "unit_price_cents": 1299
+      },
+      {
+        "product_id": "SKU-CABLE-USBC-2M",
+        "product_name": "USB-C Charging Cable 2m",
+        "quantity": 2,
+        "unit_price_cents": 1099
+      }
+    ],
+    "amount_paid_cents": 3497,
+    "currency": "USD",
+    "expected_delivery_date": "2026-10-16"
+  },
+  {
+    "order_id": "ORD-47650",
+    "customer_id": "CUST-1003",
+    "order_date": "2026-09-24T11:05:00+00:00",
+    "products": [
+      {
+        "product_id": "SKU-SHOE-RUN-42",
+        "product_name": "Trail Running Shoes (Size 42)",
+        "quantity": 1,
+        "unit_price_cents": 12000
+      }
+    ],
+    "amount_paid_cents": 12000,
+    "currency": "USD",
+    "expected_delivery_date": "2026-09-30"
+  }
+]
