@@ -11,6 +11,15 @@ import json
 import tempfile
 import pytest
 from langchain_core.messages import AIMessage 
+# Tracing is OFF for every test. This must come before any agent module is imported, because
+# the agents call load_dotenv() on import (which would pull your real Langfuse keys from .env).
+# These are assigned, not setdefault, so a real value exported in your shell cannot switch tracing on.
+# The keys are dummies: they stop Langfuse printing "no keys" warnings and mean the real keys are
+# never loaded in tests (load_dotenv does not overwrite a value that is already set).
+os.environ["LANGFUSE_TRACING_ENABLED"] = "false"
+os.environ["LANGFUSE_PUBLIC_KEY"] = "pk-lf-test-not-real"
+os.environ["LANGFUSE_SECRET_KEY"] = "sk-lf-test-not-real"
+
 
 AGENTS_DIR =  Path(__file__).resolve().parent.parent / "agents"
 sys.path.insert(0, str(AGENTS_DIR))
@@ -86,9 +95,11 @@ class FakeLLM:
     def __init__(self, script):
         self.script = list(script)
         self.calls = []          # one entry per call: the list of messages the agent sent
+        self.configs = []        # one entry per call: the config the agent passed (None if none)
 
-    def invoke(self, messages):
+    def invoke(self, messages, config=None):
         self.calls.append(list(messages))
+        self.configs.append(config)      # what the agent passed as config (callbacks etc.)
         if not self.script:
             raise AssertionError(f"model called {len(self.calls)} times but the script only had "
                                  f"{len(self.calls) - 1} replies (the loop made an unexpected extra call)")

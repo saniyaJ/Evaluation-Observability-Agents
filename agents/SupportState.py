@@ -27,7 +27,6 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-
 from deliveryIssue import DeliveryIssueAgent
 from escalationHuman import (
     EscalationHumanAgent,
@@ -38,6 +37,7 @@ from orderDetails import FetchOrderAgent
 from paymentBilling import PaymentBillingAgent
 from routing import ContentRouter
 from guardrail import guard
+from observability import trace_request
 logger = logging.getLogger(__name__)
 
 FALLBACK_REPLY = "Request could not be completed. Please contact support"
@@ -57,6 +57,8 @@ class SupportState(TypedDict, total=False):
     reply: str                                        # what the customer is told
     escalation: dict | None                           # hand-off payload or ticket, if any
     ticket_id: str | None
+    guard: dict                                       # guard findings for this run: {"input": [...], "output": [...]}
+    output_blocked: bool                              # output guard held the reply back and no ticket exists yet
 
 def _blocking(results) -> list:
     """Failed checks that are serious enough to block (risk_level >= 2)."""
@@ -65,6 +67,22 @@ def _blocking(results) -> list:
 
 def _describe(results) -> list[dict]:
     return [{"risk_level": r.risk_level, "reason": r.reason} for r in (results or [])]
+
+
+def _record_outcome(trace, state: dict) -> None:
+    """Put the result of one run on the trace: what was said, where it went, and four scores."""
+    route = state.get("route") or "unknown"
+    output_blocked = any(d.get("risk_level", 0) >= 2 for d in (state.get("guard") or {}).get("output", []))
+    trace.set_output(state.get("reply", ""))
+    trace.set_metadata({
+        "route": route,
+        "order_id": state.get("order_id"),
+        "ticket_id": state.get("ticket_id"),
+    })
+    trace.score("route", route)                                   # which agent handled it
+    trace.score("input_blocked", route == "blocked")
+    trace.score("output_blocked", output_blocked)
+    trace.score("ticket_created", bool(state.get("ticket_id")))
 
 
 def _thread_id(config: RunnableConfig | None):
@@ -269,7 +287,7 @@ def build_graph(
   
     def after_agent(state: SupportState):
         payload = state.get("escalation")
-        return "escalation" if payload and not payload.get("ticket_id") else "finalize"
+        return "escalation" if payload and not payload.get("ticket_id") else "output_guard"
 
     graph = StateGraph(SupportState)
     graph.add_node("input_guard", input_guard_node)
@@ -308,10 +326,14 @@ class SupportSystem:
         self.graph = build_graph(**parts)
 
     def run(self, message: str, thread_id: str = "default") -> dict:
-        """Run one message and return the whole final state."""
-        return self.graph.invoke(
-            {"query": message}, config={"configurable": {"thread_id": thread_id}}
-        )
+        """Run one message and return the whole final state. One call = one trace."""
+        with trace_request("support-chat", session_id=thread_id, input=message) as trace:
+            state = self.graph.invoke(
+                {"query": message},
+                config={"configurable": {"thread_id": thread_id}, "callbacks": trace.callbacks},
+            )
+            _record_outcome(trace, state)
+            return state
 
     def ask(self, message: str, thread_id: str = "default") -> str:
         return self.run(message, thread_id)["reply"]
@@ -332,4 +354,4 @@ if __name__ == "__main__":
         if text.lower() in {"quit", "exit"}:
             break
         if text:
-            print("Agent:", system.ask(text, thread_id="cli"))
+            print("Agent:", system.ask(text, thread_id="cli"))
