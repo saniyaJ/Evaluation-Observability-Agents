@@ -65,7 +65,10 @@ MAX_HISTORY = 10     # how many earlier chat messages the agent reads
 ASK_ORDER_ID = "Please share your order ID? Order Id format is ORD-5 digit number."
 FALLBACK = "Request could not be completed. Please contact support"
 ORDER_ID_ERROR = "A valid order id (for example ORD-48213) is required"
-
+# warning code:
+ITEM_NOT_IN_ORDER = "item_not_in_order"    
+NO_WRONG_PRODUCT = "no_wrong_product"   
+ORDER_NOT_FOUND ="no_order_found"
 
 # --------------------------------------------------------------------------
 # Data helpers
@@ -113,7 +116,12 @@ def _get_verified_order(order_id):
     order = next((o for o in _load_json(ORDERS_FILE) if o["order_id"].upper() == extracted), None)
     if order is None:
         return None, {
-            "error": f"No order found with id {extracted}. Ask the customer to double-check it."
+            "error": f"No order found with id {extracted}. Ask the customer to double-check it.",
+            "warnings":[make_warning(
+                ORDER_NOT_FOUND,
+                "No order found",
+                detail={"order_id_sent": order_id},
+            )],
         }
     return order, None
 
@@ -155,7 +163,6 @@ def _match_ordered_item(description, products):
     return best
 
 
-ITEM_NOT_IN_ORDER = "item_not_in_order"   # warning code: nothing the customer named is in the order
 
 
 def _explain_no_match(description, products):
@@ -364,6 +371,19 @@ def report_wrong_product(order_id: str, received_items: list[str]) -> str:
                 "What the customer says they received matches the order. Tell them "
                 "so and ask what looks wrong."
             ),
+            
+            # for the trace, not the model: the trace records this result as it is, and the agent
+            # loop removes "warnings" before the model sees it
+            "warnings":[make_warning(
+                NO_WRONG_PRODUCT,
+                "No Wrong product passed",
+                detail={
+                    "ordered_items": ordered_names,
+                    "described_items": received_items,
+                },
+            )],
+                        
+         
         })
 
     handoff = escalate_to_human(
@@ -512,4 +532,4 @@ class DeliveryIssueAgent:
             "issue_type": "agent_failure",
             "details": {"reason": "tool loop limit reached"},
         }
-        return {"reply": FALLBACK, "order_id": found, "escalation": failure}
+        return {"reply": FALLBACK, "order_id": found, "escalation": failure}
