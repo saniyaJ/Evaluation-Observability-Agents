@@ -31,6 +31,7 @@ import logging
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from escalationHuman import create_ticket, ticket_reply
+from observability import make_warning
 
 # --------------------------------------------------------------------------
 # Config - point DATA_DIR at the folder that holds your JSON files
@@ -154,6 +155,24 @@ def _match_ordered_item(description, products):
     return best
 
 
+ITEM_NOT_IN_ORDER = "item_not_in_order"   # warning code: nothing the customer named is in the order
+
+
+def _explain_no_match(description, products):
+    """Why one piece of customer text matched no ordered product (evidence for the warning).
+    "found_in_no_product" are the customer's words that match no word of any product name:
+      - words like "broken" or "piece"  -> the model passed the damage, not a product name
+      - a real product word             -> a spelling the matcher did not accept, or not ordered
+      - an empty list                   -> every word exists, but not all in ONE product name"""
+    words = _tokens(description)
+    name_tokens = [_tokens(p["product_name"]) for p in products]
+    return {
+        "customer_said": description,
+        "words": words,
+        "found_in_no_product": [w for w in words if not any(_word_in_name(w, t) for t in name_tokens)],
+    }
+
+
 # --------------------------------------------------------------------------
 # Escalation (DUMMY ticket)
 # --------------------------------------------------------------------------
@@ -231,13 +250,25 @@ def _report_item_issue(order_id, items, items_name, issue_type):
         "not_in_order": not_in_order,
     }
     if not verified:
+        ordered_names = [p["product_name"] for p in order["products"]]
         result.update(
             escalated=False,
-            ordered_items=[p["product_name"] for p in order["products"]],
+            ordered_items=ordered_names,
             message=(
                 "None of the products the customer named are in this order. Tell "
                 "them what the order contains and ask which product they mean."
             ),
+            # for the trace, not the model: the trace records this result as it is, and the agent
+            # loop removes "warnings" before the model sees it
+            warnings=[make_warning(
+                ITEM_NOT_IN_ORDER,
+                "none of the item names matched the order",
+                detail={
+                    "issue_type": issue_type,
+                    "ordered_items": ordered_names,
+                    "items": [_explain_no_match(text, order["products"]) for text in not_in_order],
+                },
+            )],
         )
     else:
         result.update(
@@ -409,6 +440,23 @@ def _pick_handoff(tool_result):
     return None
 
 
+def _without_warnings(tool_result):
+    """The tool result as the MODEL should see it: without the "warnings" list.
+
+    A tool reports a problem by adding "warnings" (see observability.make_warning) to its JSON result.
+    The trace records every tool result exactly as the tool returned it, so the warning shows on that
+    tool's step there. The model gets the result without it. A result that is not a JSON object, or has
+    no "warnings", comes back unchanged."""
+    try:
+        data = json.loads(tool_result)
+    except (TypeError, ValueError):
+        return tool_result
+    if not isinstance(data, dict) or "warnings" not in data:
+        return tool_result
+    del data["warnings"]
+    return json.dumps(data)
+
+
 class DeliveryIssueAgent:
     """Stateless: the caller keeps the chat history and the order id (shared
     state) and passes them in. run() returns a dict:
@@ -452,6 +500,7 @@ class DeliveryIssueAgent:
                     result = tool_fn.invoke(call["args"])
                 except Exception as exc:  # keep the conversation alive on a bad tool call
                     result = json.dumps({"error": f"Tool call failed: {exc}"})
+                result = _without_warnings(result)   # the model never sees the warnings
                 escalation = _pick_handoff(result) or escalation
                 messages.append(ToolMessage(content=result, tool_call_id=call["id"]))
 
@@ -463,4 +512,4 @@ class DeliveryIssueAgent:
             "issue_type": "agent_failure",
             "details": {"reason": "tool loop limit reached"},
         }
-        return {"reply": FALLBACK, "order_id": found, "escalation": failure}
+        return {"reply": FALLBACK, "order_id": found, "escalation": failure}

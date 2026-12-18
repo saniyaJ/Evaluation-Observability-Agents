@@ -115,6 +115,22 @@ def flush_tracing() -> None:
 
 
 # --------------------------------------------------------------------------
+# Warning signals: things that worked but deserve a look
+# --------------------------------------------------------------------------
+# A tool that notices a problem adds a list "warnings" (built with make_warning) to its JSON result.
+# The trace records what every tool returned, so the warning shows on that tool's own step. The agent
+# loop removes "warnings" before the model sees the result. Nothing else needs to know about it.
+def make_warning(code: str, message: str, detail: dict | None = None) -> dict:
+    """One warning signal.
+
+        code     a stable id to search for, e.g. "item_not_in_order"
+        message  what happened, in words (fixed text: no customer words)
+        detail   evidence for you: free-form, must be JSON-friendly
+    """
+    return {"code": code, "message": message, "detail": dict(detail or {})}
+
+
+# --------------------------------------------------------------------------
 # One request = one trace
 # --------------------------------------------------------------------------
 class _NoopTrace:

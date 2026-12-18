@@ -85,6 +85,23 @@ def make_system(od, tmp_path, monkeypatch):
     return build
 
 
+@pytest.fixture
+def make_delivery_system(di, monkeypatch):
+    """make_delivery_system(replies) -> a real SupportSystem whose router always picks the delivery agent
+    (the REAL DeliveryIssueAgent, with only its model faked). Data and tickets go to a temp folder."""
+    import SupportState
+
+    def build(replies=()):
+        monkeypatch.setattr(SupportState, "guard", FakeGuard())
+        agent = di.DeliveryIssueAgent()
+        agent.llm = FakeChat(responses=list(replies))
+        return SupportState.SupportSystem(router=FakeRouter("delivery_issue"), order_agent=object(),
+                                          payment_agent=object(), delivery_agent=agent)
+    return build
+
+
+NO_MATCH = [tool_reply("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["blue hoodie"]}),
+            AIMessage(content="Your order has a t-shirt and socks. Which one do you mean?")]
 WHERE_IS_IT = [tool_reply("fetch_delivery_info", {"order_id": "ORD-10003"}), AIMessage(content="It was delivered in Austin.")]
 
 
@@ -153,6 +170,33 @@ def test_conversation_history_still_works_with_tracing_off(make_system):
     system.run("where is ORD-10003?", thread_id="h")
     system.run("thanks", thread_id="h")
     assert [m.type for m in system.history("h")] == ["human", "ai", "human", "ai"]
+
+
+def test_a_delivery_warning_changes_nothing_for_the_customer_when_tracing_is_off(make_delivery_system):
+    state = make_delivery_system(NO_MATCH).run("my hoodie is broken ORD-10001", thread_id="t")
+    assert state["reply"] == "Your order has a t-shirt and socks. Which one do you mean?"
+    assert "warnings" not in state and state["ticket_id"] is None
+
+
+# ---- the warning record (a plain function, no Langfuse involved)
+def test_make_warning_has_three_fields():
+    assert observability.make_warning("c", "m", {"a": 1}) == {"code": "c", "message": "m", "detail": {"a": 1}}
+
+
+def test_make_warning_without_detail_has_an_empty_one():
+    assert observability.make_warning("c", "m")["detail"] == {}
+
+
+def test_make_warning_copies_the_detail_it_is_given():
+    detail = {"a": [1]}
+    w = observability.make_warning("c", "m", detail)
+    detail["b"] = 2
+    assert w["detail"] == {"a": [1]}
+
+
+def test_a_warning_survives_a_json_round_trip():
+    w = observability.make_warning("c", "m", {"a": ["x"], "n": 1})
+    assert json.loads(json.dumps(w)) == w
 
 
 # =============================================================================== B. tracing broken
@@ -418,6 +462,103 @@ def test_an_error_inside_the_graph_still_reaches_the_caller(mem, make_system):
     system.graph.invoke = explode
     with pytest.raises(RuntimeError, match="graph exploded"):
         system.run("where is ORD-10003?", thread_id="t")
+
+
+# ---- warnings: the trace shows them on the tool's own step; the model never gets them
+def tool_steps(mem, name):
+    return [sp for sp in mem.spans() if mem.kind(sp) == "tool" and sp.name == name]
+
+
+def output_of(span):
+    return json.loads(span.attributes["langfuse.observation.output"])
+
+
+def model_calls(mem):
+    """The model calls (generations) in the order they happened."""
+    return sorted((sp for sp in mem.spans() if mem.kind(sp) == "generation"), key=lambda sp: sp.start_time)
+
+
+def test_the_tool_step_in_the_trace_shows_the_warning(mem, make_delivery_system):
+    make_delivery_system(NO_MATCH).run("my hoodie is broken ORD-10001", thread_id="t")
+    (step,) = tool_steps(mem, "report_broken_product")
+    (warning,) = output_of(step)["warnings"]
+    assert warning["code"] == "item_not_in_order"
+    assert warning["detail"]["issue_type"] == "broken_product"
+    assert warning["detail"]["ordered_items"] == ["Black Cotton T-Shirt (M)", "Cotton Socks 3-Pack"]
+    assert warning["detail"]["items"][0]["customer_said"] == "blue hoodie"
+    assert warning["detail"]["items"][0]["found_in_no_product"] == ["blue", "hoodie"]
+
+
+def test_each_tool_step_keeps_its_own_warning(mem, make_delivery_system):
+    replies = [tool_reply("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["blue hoodie"]}, "a"),
+               tool_reply("report_missing_item", {"order_id": "ORD-10001", "missing_items": ["red cap"]}, "b"),
+               AIMessage(content="Which product do you mean?")]
+    make_delivery_system(replies).run("ORD-10001", thread_id="t")
+    (broken,) = tool_steps(mem, "report_broken_product")
+    (missing,) = tool_steps(mem, "report_missing_item")
+    assert [i["customer_said"] for i in output_of(broken)["warnings"][0]["detail"]["items"]] == ["blue hoodie"]
+    assert [i["customer_said"] for i in output_of(missing)["warnings"][0]["detail"]["items"]] == ["red cap"]
+    assert output_of(broken)["warnings"][0]["detail"]["issue_type"] == "broken_product"
+    assert output_of(missing)["warnings"][0]["detail"]["issue_type"] == "missing_item"
+
+
+def test_the_model_call_after_the_tool_does_not_contain_the_warning(mem, make_delivery_system):
+    make_delivery_system(NO_MATCH).run("my hoodie is broken ORD-10001", thread_id="t")
+    (step,) = tool_steps(mem, "report_broken_product")
+    assert "item_not_in_order" in step.attributes["langfuse.observation.output"]          # the trace has it ...
+    last_call = model_calls(mem)[-1].attributes["langfuse.observation.input"]
+    assert "item_not_in_order" not in last_call and "warnings" not in last_call           # ... the model does not
+    assert "None of the products the customer named are in this order" in last_call       # but still gets the instruction
+
+
+def test_the_customers_reply_is_the_models_answer(mem, make_delivery_system):
+    state = make_delivery_system(NO_MATCH).run("my hoodie is broken ORD-10001", thread_id="t")
+    assert state["reply"] == "Your order has a t-shirt and socks. Which one do you mean?"
+    assert state["ticket_id"] is None                      # nothing was escalated
+    assert mem.root().attributes["langfuse.observation.output"] == state["reply"]
+
+
+@pytest.mark.parametrize("replies, tool_name", [
+    ([tool_reply("track_order", {"order_id": "ORD-10003"}), AIMessage(content="Delivered in Austin.")], "track_order"),
+    ([tool_reply("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["socks"]}), AIMessage(content="Passed on.")],
+     "report_broken_product"),
+    ([tool_reply("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["socks", "blue hoodie"]}), AIMessage(content="Passed on.")],
+     "report_broken_product"),
+    ([tool_reply("report_wrong_product", {"order_id": "ORD-10001", "received_items": ["hoodie"]}), AIMessage(content="Passed on.")],
+     "report_wrong_product"),
+])
+def test_tool_steps_without_a_problem_have_no_warnings(mem, make_delivery_system, replies, tool_name):
+    make_delivery_system(replies).run("ORD-10001 ORD-10003", thread_id="t")
+    (step,) = tool_steps(mem, tool_name)
+    assert "warnings" not in output_of(step)
+
+
+def test_the_root_trace_itself_is_not_marked(mem, make_delivery_system):
+    """Warnings live on the tool step, not on the whole trace."""
+    make_delivery_system(NO_MATCH).run("my hoodie is broken ORD-10001", thread_id="t")
+    attrs = mem.root().attributes
+    assert "langfuse.observation.level" not in attrs and "langfuse.observation.status_message" not in attrs
+    assert not any("warning" in key for key in attrs)
+    assert mem.score_values() == {"route": "delivery_issue", "input_blocked": 0.0,
+                                  "output_blocked": 0.0, "ticket_created": 0.0}
+
+
+def test_a_brand_new_warning_from_any_tool_shows_on_its_step_and_is_hidden_from_the_model(mem, make_delivery_system, di, monkeypatch):
+    """The point of the design: someone adds a warning in a tool and it is on the trace, with no other change."""
+    from langchain_core.tools import tool as lc_tool
+
+    @lc_tool
+    def track_order(order_id: str) -> str:
+        """track"""
+        return json.dumps({"status": "slow carrier", "warnings": [
+            observability.make_warning("carrier_delay", "carrier is late", {"days": 9})]})
+
+    monkeypatch.setitem(di.TOOL_MAP, "track_order", track_order)
+    replies = [tool_reply("track_order", {"order_id": "ORD-10001"}), AIMessage(content="It is late.")]
+    make_delivery_system(replies).run("where is ORD-10001", thread_id="t")
+    (step,) = tool_steps(mem, "track_order")
+    assert output_of(step)["warnings"] == [{"code": "carrier_delay", "message": "carrier is late", "detail": {"days": 9}}]
+    assert "carrier_delay" not in model_calls(mem)[-1].attributes["langfuse.observation.input"]
 
 
 # =============================================================================== D. tickets and @observed

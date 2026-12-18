@@ -138,7 +138,7 @@ def make_agent(od):
 def di(tmp_path, monkeypatch):
     """The deliveryIssue module pointed at the small known data folder. Tickets the tools create are
     written to tickets.json in that same temporary folder (never your real data/tickets.json)."""
-    import deliveryIssue
+    import agents.deliveryIssue as deliveryIssue
     import escalationHuman
     (tmp_path / deliveryIssue.ORDERS_FILE).write_text(json.dumps(ORDERS))
     (tmp_path / deliveryIssue.DELIVERY_FILE).write_text(json.dumps(DELIVERIES))

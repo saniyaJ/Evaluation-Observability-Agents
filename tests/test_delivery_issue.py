@@ -534,3 +534,171 @@ def test_the_scripted_model_fails_loudly_on_an_unexpected_extra_call(make_delive
     agent, _ = make_delivery_agent([])
     with pytest.raises(AssertionError, match="unexpected extra call"):
         agent.run("ORD-10001")
+
+
+# =============================================================================== I. warnings from the tools
+# A tool reports a problem by adding "warnings" to its JSON result (observability.make_warning records).
+# The trace records the result as the tool returned it, so the warning shows on that tool's own step there.
+# The agent loop removes it before the model sees the result. Nothing else collects or counts warnings.
+# First warning: a broken / missing-item report where NONE of the products the customer named match the
+# order. It is not escalated, so you can check: is the product really not in the order, or is the matching wrong?
+ORDERED = ["Black Cotton T-Shirt (M)", "Cotton Socks 3-Pack"]       # ORD-10001, as in the data above
+TOOLS_WITH_ITEMS = [("report_broken_product", "broken_items", "broken_product"),
+                    ("report_missing_item", "missing_items", "missing_item")]
+MODEL_VISIBLE_KEYS = {"order_id", "verified_items", "not_in_order", "escalated", "ordered_items", "message"}
+
+
+def tool_json(di, tool_name, order_id="ORD-10001", **args):
+    """A tool's raw result, parsed."""
+    return json.loads(di.TOOL_MAP[tool_name].invoke({"order_id": order_id, **args}))
+
+
+@pytest.mark.parametrize("tool_name, arg, issue_type", TOOLS_WITH_ITEMS)
+def test_no_matching_item_returns_a_warning_with_what_the_customer_said(di, tool_name, arg, issue_type):
+    data = tool_json(di, tool_name, **{arg: ["blue hoodie"]})
+    assert data["escalated"] is False
+    assert data["warnings"] == [{
+        "code": "item_not_in_order",
+        "message": "none of the item names matched the order",
+        "detail": {
+            "issue_type": issue_type,
+            "ordered_items": ORDERED,
+            "items": [{"customer_said": "blue hoodie", "words": ["blue", "hoodie"],
+                       "found_in_no_product": ["blue", "hoodie"]}],
+        },
+    }]
+
+
+def test_the_code_constant(di):
+    assert di.ITEM_NOT_IN_ORDER == "item_not_in_order"
+
+
+@pytest.mark.parametrize("said, words, found_nowhere", [
+    ("broken piece", ["broken", "piece"], ["broken", "piece"]),   # the damage was passed, not a product
+    ("blue hoodie", ["blue", "hoodie"], ["blue", "hoodie"]),      # genuinely not ordered
+    ("black socks", ["black", "socks"], []),                      # each word exists, but not in ONE product name
+    ("the", [], []),                                              # nothing meaningful to match
+])
+def test_the_warning_says_why_nothing_matched(di, said, words, found_nowhere):
+    data = tool_json(di, "report_broken_product", broken_items=[said])
+    assert data["warnings"][0]["detail"]["items"] == [
+        {"customer_said": said, "words": words, "found_in_no_product": found_nowhere}]
+
+
+def test_every_unmatched_text_is_listed_in_order(di):
+    data = tool_json(di, "report_missing_item", missing_items=["blue hoodie", "red cap"])
+    assert [i["customer_said"] for i in data["warnings"][0]["detail"]["items"]] == ["blue hoodie", "red cap"]
+
+
+def test_the_warning_uses_the_products_of_that_order(di):
+    data = tool_json(di, "report_broken_product", order_id="ORD-10002", broken_items=["black socks"])
+    detail = data["warnings"][0]["detail"]
+    assert detail["ordered_items"] == ["Steel Water Bottle"] and detail["items"][0]["found_in_no_product"] == ["black", "socks"]
+
+
+def test_the_tool_result_only_adds_the_warnings_key(di):
+    data = tool_json(di, "report_broken_product", broken_items=["blue hoodie"])
+    assert set(data) == MODEL_VISIBLE_KEYS | {"warnings"}
+    assert data["verified_items"] == [] and data["not_in_order"] == ["blue hoodie"]
+
+
+# ---- results with NO warning
+@pytest.mark.parametrize("tool_name, arg, issue_type", TOOLS_WITH_ITEMS)
+@pytest.mark.parametrize("items", [["socks", "blue hoodie"], ["socks"]])     # some matched / all matched
+def test_matching_items_give_no_warning(di, tool_name, arg, issue_type, items):
+    assert "warnings" not in tool_json(di, tool_name, **{arg: items})
+
+
+@pytest.mark.parametrize("tool_name, arg, issue_type", TOOLS_WITH_ITEMS)
+def test_tool_errors_give_no_warning(di, tool_name, arg, issue_type):
+    for bad in (dict(order_id="nope", **{arg: ["socks"]}), dict(order_id="ORD-99999", **{arg: ["socks"]}),
+                dict(**{arg: []})):
+        data = tool_json(di, tool_name, **bad)
+        assert "error" in data and "warnings" not in data
+
+
+@pytest.mark.parametrize("received", [["blue hoodie"], ["black t-shirt"]])
+def test_a_wrong_product_report_gives_no_warning(di, received):
+    # unmatched items are what a wrong-product complaint SHOULD show; matched ones are a different case
+    assert "warnings" not in tool_json(di, "report_wrong_product", received_items=received)
+
+
+def test_tracking_gives_no_warning(di):
+    assert "warnings" not in tool_json(di, "track_order")
+
+
+# ---- _without_warnings: what the model is handed
+WARN = {"code": "c", "message": "m", "detail": {}}
+
+
+def test_warnings_are_removed_and_everything_else_is_kept(di):
+    clean = di._without_warnings(json.dumps({"status": "ok", "n": 1, "warnings": [WARN]}))
+    assert json.loads(clean) == {"status": "ok", "n": 1}
+
+
+@pytest.mark.parametrize("bad", [[], "text", 5, None, {"code": "x"}, [WARN, "junk"]])
+def test_a_warnings_field_is_removed_whatever_it_holds(di, bad):
+    assert json.loads(di._without_warnings(json.dumps({"a": 1, "warnings": bad}))) == {"a": 1}
+
+
+def test_a_result_without_warnings_is_returned_untouched(di):
+    raw = '{"a":   1}'                                   # odd spacing proves it is not re-written
+    assert di._without_warnings(raw) is raw
+
+
+@pytest.mark.parametrize("raw", [None, "", "not json", "[]", "5", "null", '"text"', "{}", '{"escalated": false}'])
+def test_unreadable_or_unrelated_results_are_left_alone(di, raw):
+    assert di._without_warnings(raw) is raw
+
+
+# ---- through the agent loop
+@pytest.mark.parametrize("tool_name, arg, issue_type", TOOLS_WITH_ITEMS)
+def test_the_agent_still_answers_normally_when_a_warning_fires(make_delivery_agent, read_tickets, tool_name, arg, issue_type):
+    agent, _ = make_delivery_agent([
+        tool_call(tool_name, {"order_id": "ORD-10001", arg: ["blue hoodie"]}, "c"),
+        say("Your order has a t-shirt and socks. Which one do you mean?")])
+    r = agent.run("my hoodie is broken ORD-10001")
+    assert r == {"reply": "Your order has a t-shirt and socks. Which one do you mean?",
+                 "order_id": "ORD-10001", "escalation": None}
+    assert read_tickets() == []                            # nothing was escalated
+
+
+def test_the_model_does_not_see_the_warnings(make_delivery_agent):
+    agent, fake = make_delivery_agent([
+        tool_call("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["blue hoodie"]}, "c"), say("ok")])
+    agent.run("ORD-10001 hoodie broken")
+    sent = fake.calls[1][-1].content                       # the tool message handed back to the model
+    assert "warning" not in sent.lower() and "item_not_in_order" not in sent
+    assert set(json.loads(sent)) == MODEL_VISIBLE_KEYS      # exactly what it saw before warnings existed
+
+
+def test_the_model_still_sees_the_not_in_order_message(make_delivery_agent):
+    agent, fake = make_delivery_agent([
+        tool_call("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["blue hoodie"]}, "c"), say("ok")])
+    agent.run("ORD-10001 hoodie broken")
+    assert "None of the products the customer named are in this order" in json.loads(fake.calls[1][-1].content)["message"]
+
+
+def test_a_partial_match_still_escalates_and_the_model_sees_the_normal_result(make_delivery_agent, read_tickets):
+    agent, fake = make_delivery_agent([
+        tool_call("report_broken_product", {"order_id": "ORD-10001", "broken_items": ["socks", "blue hoodie"]}, "c"), say("ok")])
+    r = agent.run("ORD-10001")
+    assert r["escalation"]["ticket_id"] == "TKT-10001" and len(read_tickets()) == 1
+    assert "warnings" not in json.loads(fake.calls[1][-1].content)
+
+
+# ---- the point of the design: a NEW warning from ANY tool needs no change in the agent
+class NewKindOfTool:
+    """A made-up tool that reports a warning nobody has written code for."""
+    def invoke(self, args):
+        import observability
+        return json.dumps({"status": "slow carrier", "warnings": [
+            observability.make_warning("carrier_delay", "carrier is late", {"days": 9})]})
+
+
+def test_a_brand_new_warning_from_any_tool_is_hidden_from_the_model(make_delivery_agent, di, monkeypatch):
+    monkeypatch.setitem(di.TOOL_MAP, "track_order", NewKindOfTool())
+    agent, fake = make_delivery_agent([tool_call("track_order", {"order_id": "ORD-10001"}, "t"), say("It is late.")])
+    r = agent.run("where is ORD-10001")
+    assert r["reply"] == "It is late."
+    assert json.loads(fake.calls[1][-1].content) == {"status": "slow carrier"}
