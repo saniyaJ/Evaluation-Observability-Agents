@@ -70,7 +70,6 @@ It read traces back from Langfuse through its Observations API and report on the
 
 Warning and tool-call reports show, for each trace: trace id, thread id, customer message, reply, and the tool input, tool output and warning details. Results can be saved as JSON in `tracing_analysis/output/`.
 
-Needs `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL`. These scripts were checked against a local stand-in server, not yet against real Langfuse Cloud traces.
 
 ---
 
